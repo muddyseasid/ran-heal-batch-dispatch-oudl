@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from ran_heal_frames.batch_settlement.contracts import BatchConclusion
 from ran_heal_frames.corrupt_script_vault.contracts import VaultRecord
 from ran_heal_frames.tower_checkpoint_db.contracts import DispatchOrderRecord
 
@@ -57,14 +58,25 @@ class GateStepResult:
     committed_orders: tuple[DispatchOrderRecord, ...] = ()
     quarantined: tuple[VaultRecord, ...] = ()
     buffered_pending_count: int = 0
+    batch_conclusion: BatchConclusion | None = None
+
+    @property
+    def batch_verdict(self) -> BatchConclusion | None:
+        """Alias for the seal batch conclusion."""
+        return self.batch_conclusion
 
     def to_dict(self) -> dict[str, Any]:
+        conclusion = (
+            self.batch_conclusion.to_dict() if self.batch_conclusion is not None else None
+        )
         return {
             "decision": self.decision.value,
             "early_emitted": [item.to_dict() for item in self.early_emitted],
             "committed_orders": [item.to_dict() for item in self.committed_orders],
             "quarantined": [item.to_dict() for item in self.quarantined],
             "buffered_pending_count": self.buffered_pending_count,
+            "batch_conclusion": conclusion,
+            "batch_verdict": conclusion,
         }
 
 
@@ -78,8 +90,18 @@ class GateSessionReport:
     committed_orders: tuple[DispatchOrderRecord, ...]
     quarantined: tuple[VaultRecord, ...]
     buffered_pending: int
+    batch_conclusions: tuple[BatchConclusion, ...] = ()
+
+    @property
+    def batch_verdicts(self) -> tuple[BatchConclusion, ...]:
+        return self.batch_conclusions
+
+    @property
+    def latest_batch_conclusion(self) -> BatchConclusion | None:
+        return self.batch_conclusions[-1] if self.batch_conclusions else None
 
     def to_dict(self) -> dict[str, Any]:
+        conclusions = [item.to_dict() for item in self.batch_conclusions]
         return {
             "session_id": self.session_id,
             "ne_id": self.ne_id,
@@ -89,4 +111,7 @@ class GateSessionReport:
             "committed_orders": [item.to_dict() for item in self.committed_orders],
             "quarantined": [item.to_dict() for item in self.quarantined],
             "buffered_pending": self.buffered_pending,
+            "batch_conclusions": conclusions,
+            "batch_verdicts": conclusions,
+            "batch_conclusion": conclusions[-1] if conclusions else None,
         }

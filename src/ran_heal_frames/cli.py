@@ -12,6 +12,7 @@ from typing import Sequence
 
 from ran_heal_frames.coordinator import (
     RanHealPipeline,
+    run_batch_probe,
     run_benchmark,
     run_demo_workflow,
     run_fuzz_suite,
@@ -44,6 +45,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuzz.add_argument("--iterations", type=int, default=40, help="Number of split-equivalence rounds")
     p_fuzz.add_argument("--data-dir", default=None, help="Optional data directory")
 
+    p_batch = sub.add_parser(
+        "batch",
+        help="Verify sealed batch conclusions: dependency cascade, partial release, shuffle/split equivalence and SLO",
+    )
+    p_batch.add_argument("--seed", type=int, default=42, help="Deterministic shuffle seed")
+    p_batch.add_argument("--items", type=int, default=600, help="Synthetic batch size for adjudication perf")
+    p_batch.add_argument("--data-dir", default=None, help="Optional data directory (defaults to tempdir)")
+
     p_serve = sub.add_parser("serve", help="Run ThreadingHTTPServer API")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -68,6 +77,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fuzz":
         result = run_fuzz_suite(
             seed=args.seed, iterations=args.iterations, data_dir=args.data_dir
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "batch":
+        result = run_batch_probe(
+            seed=args.seed, items=args.items, data_dir=args.data_dir
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1

@@ -1,6 +1,8 @@
 """Public facade for the SQLite WAL checkpoint and topology version ledger."""
 
 from .contracts import (
+    BatchConclusionRecord,
+    BatchItemVerdictRecord,
     CheckpointDbError,
     DispatchOrderRecord,
     HealSessionCheckpoint,
@@ -18,6 +20,8 @@ from .contracts import (
 from .service import TowerCheckpointStore
 
 __all__ = [
+    "BatchConclusionRecord",
+    "BatchItemVerdictRecord",
     "CheckpointDbError",
     "DispatchOrderRecord",
     "HealSessionCheckpoint",

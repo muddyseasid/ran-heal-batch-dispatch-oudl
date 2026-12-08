@@ -32,6 +32,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/sessions/<session_id>/finish", "summary": "Finalize session EOF and retrieve report"},
     {"method": "GET", "path": "/api/v1/orders", "summary": "List committed safe work-orders and active NE leases"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined malformed or conflicting frames"},
+    {"method": "GET", "path": "/api/v1/batches", "summary": "List sealed batch conclusions with per-order verdicts"},
+    {"method": "GET", "path": "/api/v1/batches/<batch_id>", "summary": "Fetch one batch conclusion and its per-order checklist"},
 )
 
 
@@ -89,6 +91,37 @@ class RanHealRequestHandler(BaseHTTPRequestHandler):
                 records = [q.to_dict() for q in self.server.pipeline.store.list_quarantine()]
                 self._send_json(HTTPStatus.OK, {"ok": True, "records": records})
                 return
+            batch_list_paths = (
+                "/api/v1/batches",
+                "/api/v1/batch-conclusions",
+                "/api/v1/batch_conclusions",
+            )
+            batch_detail_prefixes = (
+                "/api/v1/batches/",
+                "/api/v1/batch-conclusions/",
+                "/api/v1/batch_conclusions/",
+            )
+            if path in batch_list_paths:
+                batches = [
+                    b.to_dict()
+                    for b in self.server.pipeline.store.list_batch_conclusions()
+                ]
+                self._send_json(HTTPStatus.OK, {"ok": True, "batches": batches})
+                return
+            for prefix in batch_detail_prefixes:
+                if path.startswith(prefix):
+                    batch_id = path[len(prefix) :].strip("/")
+                    conclusion = self.server.pipeline.store.get_batch_conclusion(batch_id)
+                    if conclusion is None:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"ok": False, "error": f"Batch conclusion not found: {batch_id}"},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK, {"ok": True, "batch": conclusion.to_dict()}
+                    )
+                    return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Route not found: {path}"})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})

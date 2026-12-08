@@ -7,6 +7,11 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from ran_heal_frames.batch_settlement.contracts import BatchConclusion
+from ran_heal_frames.batch_settlement.service import (
+    BatchAdjudicator,
+    BatchSettlementService,
+)
 from ran_heal_frames.corrupt_script_vault.contracts import VaultFaultCode, VaultRecord
 from ran_heal_frames.corrupt_script_vault.service import CorruptScriptVault
 from ran_heal_frames.heal_script_fsm.contracts import (
@@ -43,6 +48,7 @@ class _SessionGateBuffer:
     early_emitted: list[EarlyEmitEvent] = field(default_factory=list)
     committed_orders: list[DispatchOrderRecord] = field(default_factory=list)
     quarantined: list[VaultRecord] = field(default_factory=list)
+    batch_conclusions: list[BatchConclusion] = field(default_factory=list)
     invalidated: bool = False
 
 
@@ -55,12 +61,48 @@ class DispatchGatePolicy:
         conflict_checker: NeConflictChecker,
         vault: CorruptScriptVault,
         config: GateConfig | None = None,
+        batch_settler: BatchSettlementService | None = None,
     ) -> None:
         self._store = store
         self._checker = conflict_checker
         self._vault = vault
         self.config = config or GateConfig()
+        self._batch_settler = batch_settler or BatchSettlementService(
+            store=store,
+            conflict_checker=conflict_checker,
+            vault=vault,
+            lease_ttl_seconds=self.config.lease_ttl_seconds,
+        )
         self._sessions: dict[str, _SessionGateBuffer] = {}
+
+    @property
+    def batch_settler(self) -> BatchSettlementService:
+        """Expose the deterministic batch adjudicator/settlement engine."""
+        return self._batch_settler
+
+    @property
+    def batch_adjudicator(self) -> BatchAdjudicator:
+        """Convenience access to the order-independent whole-batch adjudicator."""
+        return self._batch_settler.adjudicator
+
+    def adjudicate_session_batch(
+        self,
+        session_id: str,
+        *,
+        seal_frame_index: int = 0,
+        now_ts: float | None = None,
+    ) -> BatchConclusion:
+        """Adjudicate the currently buffered package of a registered session."""
+        buf = self._require_session(session_id)
+        return self._batch_settler.adjudicator.adjudicate(
+            session_id=buf.session_id,
+            ne_id=buf.ne_id,
+            topology_version=buf.locked_topology_version,
+            policy_epoch=buf.locked_policy_epoch,
+            plans=list(buf.buffered_actions.values()),
+            seal_frame_index=seal_frame_index,
+            now_ts=now_ts,
+        )
 
     def register_session(
         self,
@@ -195,6 +237,7 @@ class DispatchGatePolicy:
             committed_orders=tuple(buf.committed_orders),
             quarantined=tuple(buf.quarantined),
             buffered_pending=len(buf.buffered_actions),
+            batch_conclusions=tuple(buf.batch_conclusions),
         )
 
     def _handle_heal_action(
@@ -318,37 +361,26 @@ class DispatchGatePolicy:
         event: ParsedProtocolEvent,
         byte_watermark: int,
     ) -> GateStepResult:
-        committed: list[DispatchOrderRecord] = []
-        quarantined: list[VaultRecord] = []
-        batch_disruptive_nes: set[str] = set()
-
-        for seq in sorted(buf.buffered_actions):
-            plan = buf.buffered_actions[seq]
-            verdict = self._checker.evaluate_action(
-                plan, pending_batch_disruptive_nes=batch_disruptive_nes
-            )
-            if not verdict.allowed:
-                qrec = self._quarantine_verdict(
-                    buf, plan, verdict.primary_code, verdict.detail, byte_watermark
-                )
-                quarantined.append(qrec)
-                continue
-
-            order, qrec = self._commit_single_plan(
-                buf,
-                plan,
-                is_disruptive=verdict.is_disruptive,
-                byte_watermark=byte_watermark,
-            )
-            if qrec is not None:
-                quarantined.append(qrec)
-                continue
-            if order is not None:
-                committed.append(order)
-                if verdict.is_disruptive:
-                    batch_disruptive_nes.add(plan.ne_id)
+        # The complete staged package is adjudicated as one deterministic batch:
+        # canonical seq ordering + dependency closure make the per-order outcome
+        # independent of frame arrival order, dependency placement, or chunking.
+        plans = list(buf.buffered_actions.values())
+        settlement = self._batch_settler.settle(
+            session_id=buf.session_id,
+            ne_id=buf.ne_id,
+            locked_topology_version=buf.locked_topology_version,
+            locked_policy_epoch=buf.locked_policy_epoch,
+            plans=plans,
+            seal_frame_index=event.frame_index,
+            byte_watermark=byte_watermark,
+        )
+        conclusion = settlement.conclusion
 
         buf.buffered_actions.clear()
+        buf.committed_orders.extend(settlement.committed_orders)
+        buf.quarantined.extend(settlement.quarantined)
+        buf.batch_conclusions.append(conclusion)
+
         if self._store.is_session_topology_current(buf.session_id):
             self._store.advance_watermark(
                 buf.session_id,
@@ -358,14 +390,15 @@ class DispatchGatePolicy:
             )
         decision = (
             GateDecisionKind.COMMITTED_BATCH
-            if committed or not quarantined
+            if settlement.committed_orders or not settlement.quarantined
             else GateDecisionKind.QUARANTINED
         )
         return GateStepResult(
             decision=decision,
-            committed_orders=tuple(committed),
-            quarantined=tuple(quarantined),
+            committed_orders=settlement.committed_orders,
+            quarantined=settlement.quarantined,
             buffered_pending_count=0,
+            batch_conclusion=conclusion,
         )
 
     def _commit_single_plan(

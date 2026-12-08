@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from ran_heal_frames.tower_checkpoint_db.contracts import NeMutexLease, TopologyPolicyRecord
+
 
 class ConflictCode(str, Enum):
     OK = "OK"
@@ -93,3 +95,13 @@ class ConflictVerdict:
             "is_disruptive": self.is_disruptive,
             "findings": [item.to_dict() for item in self.findings],
         }
+
+
+@dataclass(frozen=True)
+class ConflictSnapshot:
+    """Immutable topology + lease view shared by every item of one batch adjudication."""
+
+    active_topology: TopologyPolicyRecord
+    locked_topology: TopologyPolicyRecord
+    leases: tuple[NeMutexLease, ...]
+    locked_version_exists: bool = True

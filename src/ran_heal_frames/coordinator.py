@@ -17,9 +17,11 @@ from ran_heal_frames.cell_stream_mux import (
     MuxConfig,
     SessionNotRegisteredError,
 )
+from ran_heal_frames.batch_settlement import BatchAdjudicator, BatchSettlementService
 from ran_heal_frames.corrupt_script_vault import CorruptScriptVault, VaultFaultCode
 from ran_heal_frames.dispatch_gate_policy import DispatchGatePolicy, GateConfig
 from ran_heal_frames.heal_script_fsm import FsmFaultCode, HealScriptFsm
+from ran_heal_frames.heal_script_fsm.contracts import StagedActionPlan
 from ran_heal_frames.multibyte_utf8_stitch import Utf8StreamStitcher
 from ran_heal_frames.ne_conflict_checker import ConflictCheckConfig, NeConflictChecker
 from ran_heal_frames.sse_frame_lexer import LexerConfig, LexerFaultCode, SseFrameLexer
@@ -300,6 +302,7 @@ class RanHealPipeline:
 
             gate_report = self.gate.report_session(session_id)
             all_vault = self.vault.list_records(session_id)
+            batch_conclusions = [item.to_dict() for item in gate_report.batch_conclusions]
             return {
                 "session_id": session_id,
                 "ne_id": rt.ne_id,
@@ -309,6 +312,14 @@ class RanHealPipeline:
                 "early_emitted": [item.to_dict() for item in gate_report.early_emitted],
                 "committed_orders": [item.to_dict() for item in gate_report.committed_orders],
                 "quarantined": [item.to_dict() for item in all_vault],
+                "batch_conclusions": batch_conclusions,
+                "batch_conclusion": (
+                    batch_conclusions[-1] if batch_conclusions else None
+                ),
+                "batch_verdicts": batch_conclusions,
+                "batch_verdict": (
+                    batch_conclusions[-1] if batch_conclusions else None
+                ),
                 "session_checkpoint": self.store.get_session(session_id).to_dict(),
             }
 
@@ -371,6 +382,7 @@ class RanHealPipeline:
             "committed_orders": len(self.store.list_orders()),
             "active_leases": len(self.store.list_active_leases()),
             "quarantined_records": len(self.store.list_quarantine()),
+            "batch_conclusions": len(self.store.list_batch_conclusions()),
         }
 
     def _handle_lexer_faults(
@@ -551,6 +563,55 @@ def run_demo_workflow(data_dir: str | Path) -> dict[str, Any]:
         pipeline.feed_bytes(s3, b'event: session_seal\ndata: {"total_actions":1}\n\n')
         r3 = pipeline.finish_session(s3)
 
+        # 4. Batch sealing verdict: mutex-blocked precondition lock + dependent reset
+        #    withheld as a non-standalone order, one RF out-of-range item blocked,
+        #    and an independent recovery cell released together with a batch conclusion.
+        batch_dir = Path(data_dir) / "batch_settlement_demo"
+        batch_pipeline = RanHealPipeline(batch_dir)
+        batch_summary: dict[str, Any] = {}
+        try:
+            ts = int(time.time() * 1000)
+            bs_id = f"sess-demo-batch-{ts}"
+            bext_id = f"sess-demo-batch-lease-{ts}"
+            seed_batch_scenario_lease(
+                batch_pipeline.store,
+                ext_session_id=bext_id,
+                idempotency_key=f"{bext_id}:9:neighbor-lease",
+            )
+            batch_pipeline.open_session(bs_id, "gNB-BJ-001")
+            batch_raw = build_batch_verdict_stream()
+            for piece in slice_bytes(batch_raw, "random", seed=303):
+                batch_pipeline.feed_bytes(bs_id, piece)
+            rb = batch_pipeline.finish_session(bs_id)
+            bc = rb.get("batch_conclusion") or {}
+            batch_summary = {
+                "session_id": bs_id,
+                "batch_id": bc.get("batch_id"),
+                "verdict": bc.get("verdict"),
+                "conclusion_digest": bc.get("conclusion_digest"),
+                "dispositions": [
+                    {
+                        "action_seq": item["action_seq"],
+                        "ne_id": item["ne_id"],
+                        "command": item["command"],
+                        "disposition": item["disposition"],
+                        "reason_code": item["reason_code"],
+                        "blocker_seq": item["blocker_seq"],
+                        "root_reason_code": item["root_reason_code"],
+                        "order_id": item["order_id"],
+                    }
+                    for item in bc.get("items", [])
+                ],
+                "committed_orders": [
+                    {"action_seq": o["action_seq"], "ne_id": o["ne_id"], "batch_id": o.get("batch_id")}
+                    for o in rb["committed_orders"]
+                    if o["session_id"] == bs_id
+                ],
+                "quarantine_codes": [q["fault_code"] for q in rb["quarantined"]],
+            }
+        finally:
+            batch_pipeline.close()
+
         return {
             "ok": True,
             "primary_session": {
@@ -573,6 +634,7 @@ def run_demo_workflow(data_dir: str | Path) -> dict[str, Any]:
                 "committed_orders": len(r3["committed_orders"]),
                 "quarantined": len(r3["quarantined"]),
             },
+            "batch_settlement": batch_summary,
             "health": pipeline.health_snapshot(),
         }
     finally:
@@ -619,15 +681,27 @@ def run_benchmark(items: int = 600, data_dir: str | Path | None = None) -> dict[
 
             latencies_ms.sort()
             p95_idx = min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))
+            throughput = round((count + 1) / elapsed_s, 1)
+            p95_latency = round(latencies_ms[p95_idx], 4)
+            slo_throughput_min_fps = 2400.0
+            slo_p95_max_ms = 1.5
             return {
                 "ok": True,
                 "items": count,
                 "frames_emitted": len(report["early_emitted"]),
                 "elapsed_ms": round(elapsed_s * 1000.0, 2),
-                "throughput_frames_per_sec": round((count + 1) / elapsed_s, 1),
-                "p95_frame_latency_ms": round(latencies_ms[p95_idx], 4),
+                "throughput_frames_per_sec": throughput,
+                "p95_frame_latency_ms": p95_latency,
                 "peak_memory_kib": round(peak_bytes / 1024.0, 2),
                 "quarantined": len(report["quarantined"]),
+                "slo": {
+                    "throughput_min_frames_per_sec": slo_throughput_min_fps,
+                    "p95_max_latency_ms": slo_p95_max_ms,
+                    "throughput_met": throughput >= slo_throughput_min_fps,
+                    "p95_met": p95_latency <= slo_p95_max_ms,
+                    "passed": throughput >= slo_throughput_min_fps
+                    and p95_latency <= slo_p95_max_ms,
+                },
             }
         finally:
             pipeline.close()
@@ -735,4 +809,307 @@ def run_fuzz_suite(
         "adversarial_quarantined": adversarial_quarantined,
         "dirty_commits": dirty_commits,
         "resync_recovered": resync_recovered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Batch sealing / 封口出单 adjudication scenario and probe
+# ---------------------------------------------------------------------------
+
+BATCH_SCENARIO_SESSION = "solo-batch-verdict"
+BATCH_SCENARIO_EXT_SESSION = "solo-batch-lease-holder"
+
+
+def build_batch_verdict_stream() -> bytes:
+    """Craft the prompt's batch: mutex-blocked precondition lock, dependent reset
+    that must not issue standalone, one RF out-of-range item, and an independent
+    recovery cell that must still be released with a complete batch conclusion.
+
+    The dependent reset (action_seq=1) is emitted BEFORE its prerequisite lock
+    (action_seq=2) to exercise 依赖后置 at the wire level.
+    """
+    return (
+        'event: alarm_ctx\n'
+        'data: {"alarm_id":"ALM-BATCH-SEAL","ne_id":"gNB-BJ-001","cell_id":"CELL-B01",'
+        '"severity":"major","summary":"封口批次裁决：前置闭锁与依赖复位"}\n\n'
+        'event: heal_action\n'
+        'data: {"action_seq":1,"ne_id":"gNB-BJ-001","command":"reset_rru",'
+        '"params":{"slot":2},"risk_level":"high","depends_on_seq":[2]}\n\n'
+        'event: rollback_step\n'
+        'data: {"for_action_seq":1,"ne_id":"gNB-BJ-001","rollback_command":"tx_power_adjust",'
+        '"params":{"tx_power_dbm":34.0}}\n\n'
+        'event: heal_action\n'
+        'data: {"action_seq":2,"ne_id":"gNB-BJ-001","command":"cell_lock",'
+        '"params":{"tx_power_dbm":34.0},"risk_level":"high"}\n\n'
+        'event: rollback_step\n'
+        'data: {"for_action_seq":2,"ne_id":"gNB-BJ-001","rollback_command":"tx_power_adjust",'
+        '"params":{"tx_power_dbm":34.0}}\n\n'
+        'event: heal_action\n'
+        'data: {"action_seq":3,"ne_id":"gNB-BJ-003","command":"reboot_bbu",'
+        '"params":{"tx_power_dbm":99.0},"risk_level":"high"}\n\n'
+        'event: rollback_step\n'
+        'data: {"for_action_seq":3,"ne_id":"gNB-BJ-003","rollback_command":"tx_power_adjust",'
+        '"params":{"tx_power_dbm":34.0}}\n\n'
+        'event: heal_action\n'
+        'data: {"action_seq":4,"ne_id":"gNB-TJ-010","command":"reset_rru",'
+        '"params":{"slot":3},"risk_level":"high"}\n\n'
+        'event: rollback_step\n'
+        'data: {"for_action_seq":4,"ne_id":"gNB-TJ-010","rollback_command":"tx_power_adjust",'
+        '"params":{"tx_power_dbm":34.0}}\n\n'
+        'event: session_seal\n'
+        'data: {"total_actions":4}\n\n'
+    ).encode("utf-8")
+
+
+def seed_batch_scenario_lease(
+    store: TowerCheckpointStore,
+    ext_session_id: str = BATCH_SCENARIO_EXT_SESSION,
+    idempotency_key: str | None = None,
+) -> None:
+    """Hold an active high-risk lease on gNB-BJ-002 (Xn neighbor of gNB-BJ-001)."""
+    store.open_session(ext_session_id, "gNB-BJ-002")
+    store.commit_dispatch_order_atomic(
+        idempotency_key=idempotency_key or f"{ext_session_id}:9:neighbor-lease",
+        session_id=ext_session_id,
+        ne_id="gNB-BJ-002",
+        action_seq=9,
+        command="reset_rru",
+        params={"slot": 1},
+        rollback={"rollback_command": "tx_power_adjust", "params": {"tx_power_dbm": 34.0}},
+        expected_topology_version=1,
+        expected_policy_epoch=1,
+        risk_level="high",
+        is_disruptive=True,
+        byte_watermark=10,
+        frame_watermark=1,
+        lease_ttl_seconds=600.0,
+    )
+
+
+def _batch_scenario_plans(session_id: str = BATCH_SCENARIO_SESSION) -> list[StagedActionPlan]:
+    def plan(seq: int, ne: str, cmd: str, deps: tuple[int, ...] = (), params: dict | None = None):
+        return StagedActionPlan(
+            session_id=session_id,
+            topology_version=1,
+            policy_epoch=1,
+            frame_index=seq,
+            action_seq=seq,
+            ne_id=ne,
+            command=cmd,
+            params=params if params is not None else {},
+            risk_level="high",
+            depends_on_seq=deps,
+            rollback_command="tx_power_adjust",
+            rollback_params={"tx_power_dbm": 34.0},
+            rollback_ne_id=ne,
+        )
+
+    return [
+        plan(1, "gNB-BJ-001", "reset_rru", deps=(2,), params={"slot": 2}),
+        plan(2, "gNB-BJ-001", "cell_lock", params={"tx_power_dbm": 34.0}),
+        plan(3, "gNB-BJ-003", "reboot_bbu", params={"tx_power_dbm": 99.0}),
+        plan(4, "gNB-TJ-010", "reset_rru", params={"slot": 3}),
+    ]
+
+
+def run_batch_probe(
+    seed: int = 42,
+    items: int = 600,
+    data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify batch conclusion semantics, shuffle/chunk equivalence, and frame SLOs."""
+    rng = random.Random(seed)
+    work_dir = Path(data_dir) if data_dir is not None else Path(tempfile.mkdtemp(prefix="ran_batch_probe_"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Direct deterministic adjudication matrix under three input orders.
+    store = TowerCheckpointStore(work_dir / "batch_probe.sqlite3")
+    try:
+        store.ensure_default_topology(FALLBACK_DEFAULTS["default_topology"])
+        vault = CorruptScriptVault(store=store)
+        checker = NeConflictChecker(store)
+        settler = BatchSettlementService(store, checker, vault, lease_ttl_seconds=600.0)
+        seed_batch_scenario_lease(store)
+        store.open_session(BATCH_SCENARIO_SESSION, "gNB-BJ-001")
+        plans = _batch_scenario_plans()
+
+        order_variants = {
+            "canonical": plans,
+            "reversed": list(reversed(plans)),
+            "shuffled": rng.sample(plans, len(plans)),
+        }
+        digests: dict[str, str] = {}
+        disposition_maps: dict[str, list[tuple]] = {}
+        settlement = None
+        for label, variant in order_variants.items():
+            conclusion = settler.adjudicator.adjudicate(
+                session_id=BATCH_SCENARIO_SESSION,
+                ne_id="gNB-BJ-001",
+                topology_version=1,
+                policy_epoch=1,
+                plans=variant,
+                seal_frame_index=9,
+            )
+            digests[label] = conclusion.conclusion_digest
+            disposition_maps[label] = [
+                (i.action_seq, i.disposition.value, i.reason_code, i.blocker_seq,
+                 i.root_reason_code)
+                for i in conclusion.items
+            ]
+            if label == "canonical":
+                settlement = settler.settle(
+                    session_id=BATCH_SCENARIO_SESSION,
+                    ne_id="gNB-BJ-001",
+                    locked_topology_version=1,
+                    locked_policy_epoch=1,
+                    plans=plans,
+                    seal_frame_index=9,
+                    byte_watermark=4096,
+                )
+
+        shuffle_equivalent = (
+            digests["canonical"] == digests["reversed"] == digests["shuffled"]
+            and disposition_maps["canonical"]
+            == disposition_maps["reversed"]
+            == disposition_maps["shuffled"]
+        )
+        conclusion = settlement.conclusion
+        expected_map = {
+            1: ("DEPENDENCY_BLOCKED", "DEPENDENCY_BLOCKED", 2, "NEIGHBOR_MUTEX_CONFLICT"),
+            2: ("BLOCKED", "NEIGHBOR_MUTEX_CONFLICT", None, None),
+            3: ("BLOCKED", "RF_PARAM_OUT_OF_RANGE", None, None),
+            4: ("DISPATCHED", "OK", None, None),
+        }
+        semantics_ok = True
+        per_order: list[dict[str, Any]] = []
+        for item in conclusion.items:
+            exp = expected_map[item.action_seq]
+            actual = (item.disposition.value, item.reason_code, item.blocker_seq,
+                      item.root_reason_code)
+            if actual != exp:
+                semantics_ok = False
+            per_order.append(item.to_dict())
+        session_orders = store.list_orders(BATCH_SCENARIO_SESSION)
+        no_standalone_dependent = all(o.action_seq != 1 for o in session_orders)
+        independent_released = any(
+            o.action_seq == 4 and o.ne_id == "gNB-TJ-010"
+            and o.batch_id == conclusion.batch_id
+            for o in session_orders
+        )
+        persisted = store.get_batch_conclusion(conclusion.batch_id)
+        conclusion_persisted = persisted is not None and len(persisted.items) == 4
+    finally:
+        store.close()
+
+    # 2) End-to-end SSE pipeline equivalence under whole / single-byte / random splits.
+    raw_stream = build_batch_verdict_stream()
+    e2e_snapshots: dict[str, tuple] = {}
+    for mode, split_seed in (("whole", 11), ("single_byte", 12), ("random", seed + 100)):
+        with tempfile.TemporaryDirectory(prefix="ran_batch_e2e_") as tmp:
+            pipe = RanHealPipeline(Path(tmp) / "data")
+            try:
+                seed_batch_scenario_lease(pipe.store)
+                pipe.open_session(BATCH_SCENARIO_SESSION, "gNB-BJ-001")
+                for piece in slice_bytes(raw_stream, mode, seed=split_seed):
+                    pipe.feed_bytes(BATCH_SCENARIO_SESSION, piece)
+                report = pipe.finish_session(BATCH_SCENARIO_SESSION)
+                bc = report["batch_conclusion"]
+                e2e_snapshots[mode] = (
+                    bc["conclusion_digest"],
+                    tuple(
+                        (i["action_seq"], i["disposition"], i["reason_code"],
+                         i["blocker_seq"], i["root_reason_code"])
+                        for i in bc["items"]
+                    ),
+                    tuple(sorted(
+                        (o["action_seq"], o["ne_id"])
+                        for o in report["committed_orders"]
+                        if o["session_id"] == BATCH_SCENARIO_SESSION
+                    )),
+                )
+            finally:
+                pipe.close()
+    chunk_equivalent = len(set(e2e_snapshots.values())) == 1
+
+    # 3) Adjudicator throughput / tail latency over a large canonical batch.
+    perf_store = TowerCheckpointStore(work_dir / "batch_perf.sqlite3")
+    try:
+        perf_store.ensure_default_topology(FALLBACK_DEFAULTS["default_topology"])
+        perf_checker = NeConflictChecker(perf_store)
+        perf_adj = BatchAdjudicator(perf_checker)
+        big_plans = [
+            StagedActionPlan(
+                session_id="perf-batch", topology_version=1, policy_epoch=1,
+                frame_index=idx, action_seq=idx + 1,
+                ne_id="gNB-TJ-011" if idx % 2 else "gNB-TJ-010",
+                command="reset_rru", params={"slot": idx % 4}, risk_level="high",
+                rollback_command="tx_power_adjust",
+                rollback_params={"tx_power_dbm": 35.0},
+                rollback_ne_id="gNB-TJ-010" if idx % 2 == 0 else "gNB-TJ-011",
+            )
+            for idx in range(max(64, int(items)))
+        ]
+        # Warm snapshot path: time one full canonical batch adjudication.
+        perf_adj.adjudicate(
+            session_id="perf-batch-warm", ne_id="gNB-TJ-010", topology_version=1,
+            policy_epoch=1, plans=big_plans, seal_frame_index=1,
+        )
+        latencies: list[float] = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            perf_adj.adjudicate(
+                session_id="perf-batch", ne_id="gNB-TJ-010", topology_version=1,
+                policy_epoch=1, plans=big_plans, seal_frame_index=1,
+            )
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+        latencies.sort()
+        seal_latency_ms = latencies[-1]
+        p95_seal_ms = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))]
+        elapsed_s = seal_latency_ms / 1000.0
+        throughput = len(big_plans) / max(elapsed_s, 1e-9)
+        amortized_item_ms = seal_latency_ms / len(big_plans)
+    finally:
+        perf_store.close()
+
+    ok = (
+        shuffle_equivalent
+        and semantics_ok
+        and no_standalone_dependent
+        and independent_released
+        and conclusion_persisted
+        and chunk_equivalent
+        and throughput >= 2400.0
+    )
+    return {
+        "ok": ok,
+        "seed": seed,
+        "batch_id": conclusion.batch_id,
+        "verdict": conclusion.verdict.value,
+        "conclusion_digest": conclusion.conclusion_digest,
+        "shuffle_order_equivalent": shuffle_equivalent,
+        "wire_split_equivalent": chunk_equivalent,
+        "semantics_checks": {
+            "precondition_blocked_by_neighbor_lease": disposition_maps["canonical"][1][1]
+            == "BLOCKED"
+            and disposition_maps["canonical"][1][2] == "NEIGHBOR_MUTEX_CONFLICT",
+            "dependent_reset_not_standalone": no_standalone_dependent,
+            "dependent_root_cause_propagated": per_order[0]["root_reason_code"]
+            == "NEIGHBOR_MUTEX_CONFLICT",
+            "out_of_range_item_blocked": disposition_maps["canonical"][2][2]
+            == "RF_PARAM_OUT_OF_RANGE",
+            "independent_cell_released_with_conclusion": independent_released,
+            "conclusion_persisted": conclusion_persisted,
+        },
+        "per_order": per_order,
+        "order_variant_digests": digests,
+        "wire_split_snapshots": {k: list(v) for k, v in e2e_snapshots.items()},
+        "adjudication_perf": {
+            "items": len(big_plans),
+            "seal_p95_latency_ms": round(p95_seal_ms, 4),
+            "seal_max_latency_ms": round(seal_latency_ms, 4),
+            "throughput_items_per_sec": round(throughput, 1),
+            "amortized_item_latency_ms": round(amortized_item_ms, 6),
+            "slo_throughput_min": 2400.0,
+            "throughput_met": throughput >= 2400.0,
+        },
     }

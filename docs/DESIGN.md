@@ -19,9 +19,13 @@ dispatch_gate_policy                           cell_stream_mux
   |      |      |                                       |
   |      |      +-------------------+                   |
   v      v                          v                   |
-ne_conflict_checker          corrupt_script_vault       |
-        |                           |                   |
-        v                           |                   |
+batch_settlement          corrupt_script_vault       |
+  |      |      |                  |                   |
+  |      |      +---------+--------+                   |
+  v      v                v                           |
+ne_conflict_checker                                     |
+        |                                               |
+        v                                               |
 heal_script_fsm                     |                   |
         |                           |                   |
         v                           |                   |
@@ -66,6 +70,12 @@ multibyte_utf8_stitch           tower_checkpoint_db (SQLite WAL)
 8. **`dispatch_gate_policy`**（早吐与整块原子落盘裁决层）
    - 区分两类帧：只读诊断与告警信息帧（`alarm_ctx`、`diag_metric`、`diag_note`、只读命令）解析完毕立即增量早吐，降低运维排障延迟；断站重启类高危动作帧（`reboot_bbu`、`reset_rru`、`cell_lock`、`pci_reassign`）在内存暂存，直到收到配套 `rollback_step` 与 `session_seal`，通过 `ne_conflict_checker` 后再与 `tower_checkpoint_db` 执行单事务原子提交（写工单 + 占互斥租约 + 推进会话水位）。
    - 若提交前检测到活跃拓扑版本已升级或回滚，立即作废并隔离所有未提交的高危缓冲帧。
+   - 封口时把完整暂存包委托给 `batch_settlement` 产出批次结论，并把结论挂到 `GateStepResult.batch_conclusion` 与会话报告。
+
+9. **`batch_settlement`**（封口批次确定性裁决与批次结论层）
+   - `BatchAdjudicator` 是整包纯函数：加载一次统一的拓扑/租约快照，按 `(action_seq, frame_index)` 规范序做依赖闭包定点解析（支持依赖目标后置、缺失与成环），再逐单复用 `NeConflictChecker` 的固定优先级裁决，并以规范序已放行的高危 NE 作为批内临时互斥占用。
+   - 前置被邻区租约/任意规则阻断时，传递依赖的复位类动作判为 `DEPENDENCY_BLOCKED` 且不生成工单；一条参数越界只阻断该单，其余合法单在同一 `PARTIALLY_DISPATCHED` 结论下放行——既不整批退回拖住独立恢复小区，也不允许无结论部分放行。
+   - `BatchSettlementService` 先持久化 `batch_conclusions`/`batch_item_verdicts`（含 `conclusion_digest` 与逐单去向），再逐单经 WAL 原子提交工单与租约并回写 `batch_id`/`order_id`，被抑制/阻断单写入隔离库，最后落定最终结论；`batch_id` 与摘要仅依赖规范后的整包内容，保证乱序、依赖后置与任意切分下逐单去向同整包一致。
 
 ## 3. 跨模块状态与版本传播
 
@@ -73,4 +83,4 @@ multibyte_utf8_stitch           tower_checkpoint_db (SQLite WAL)
 2. `cell_stream_mux` 在打开基站自愈会话时向 `tower_checkpoint_db` 登记会话并锁定 `locked_topology_version = V`。
 3. 流式分块依次穿过 `multibyte_utf8_stitch`、`sse_frame_lexer`、`heal_script_fsm`，生成带版本上下文的协议事件。
 4. `ne_conflict_checker` 严格依据 `V` 加载邻区白名单并检查当前活跃互斥租约。
-5. `dispatch_gate_policy` 在最终落盘前向 `tower_checkpoint_db` 发起带版本断言的原子事务：若活跃版本仍为 `V` 且无邻区互斥冲突，则以幂等键落盘工单并写入租约；若版本已变更或回滚，则将未提交高危帧全部转入 `corrupt_script_vault` 隔离，同时将历史已吐出的只读诊断事件与未提交动作边界清晰分离。
+5. `dispatch_gate_policy` 在最终落盘前把完整封口包交给 `batch_settlement`：先按规范序与依赖闭包产出确定性 `BatchConclusion`（逐单 `DISPATCHED`/`BLOCKED`/`DEPENDENCY_BLOCKED` 去向与摘要），再向 `tower_checkpoint_db` 发起带版本断言的原子事务：批次结论先行落盘，随后以幂等键落盘工单、写入租约并在工单上回写 `batch_id`；若版本已变更或回滚，则将未提交高危帧全部转入 `corrupt_script_vault` 隔离，同时将历史已吐出的只读诊断事件与未提交动作边界清晰分离。任何工单都可经 `batch_id` 回到批次结论逐单核对。

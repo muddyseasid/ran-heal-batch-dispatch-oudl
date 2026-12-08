@@ -1,4 +1,4 @@
-.PHONY: test demo bench fuzz serve clean
+.PHONY: test demo bench fuzz batch serve clean
 
 PYTHON ?= python3
 
@@ -13,6 +13,9 @@ bench:
 
 fuzz:
 	PYTHONPATH=src $(PYTHON) -m ran_heal_frames.cli fuzz --seed 42 --iterations 40
+
+batch:
+	PYTHONPATH=src $(PYTHON) -m ran_heal_frames.cli batch --seed 42 --items 600
 
 serve:
 	PYTHONPATH=src $(PYTHON) -m ran_heal_frames.cli serve --host 0.0.0.0 --port 8000

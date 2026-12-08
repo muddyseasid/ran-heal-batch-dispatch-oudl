@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from enum import Enum
@@ -121,6 +122,7 @@ class DispatchOrderRecord:
     risk_level: str
     status: OrderStatus
     created_at: float
+    batch_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +138,7 @@ class DispatchOrderRecord:
             "risk_level": self.risk_level,
             "status": self.status.value,
             "created_at": self.created_at,
+            "batch_id": self.batch_id,
         }
 
 
@@ -194,3 +197,108 @@ def decode_json_dict(raw_text: str | None) -> dict[str, Any] | None:
     if not isinstance(loaded, dict):
         raise CheckpointDbError("Stored JSON payload must decode to an object")
     return loaded
+
+
+@dataclass(frozen=True)
+class BatchItemVerdictRecord:
+    batch_id: str
+    action_seq: int
+    session_id: str
+    ne_id: str
+    command: str
+    disposition: str
+    reason_code: str
+    position: int
+    item_digest: str
+    blocker_seq: int | None = None
+    root_reason_code: str | None = None
+    blocking_ne: str | None = None
+    blocking_order_id: str | None = None
+    order_id: str | None = None
+    idempotency_key: str | None = None
+    quarantine_entry_id: str | None = None
+    detail: str = ""
+    depends_on_seq: tuple[int, ...] = ()
+    created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "action_seq": self.action_seq,
+            "session_id": self.session_id,
+            "ne_id": self.ne_id,
+            "command": self.command,
+            "disposition": self.disposition,
+            "reason_code": self.reason_code,
+            "blocker_seq": self.blocker_seq,
+            "root_reason_code": self.root_reason_code,
+            "blocking_ne": self.blocking_ne,
+            "blocking_order_id": self.blocking_order_id,
+            "order_id": self.order_id,
+            "idempotency_key": self.idempotency_key,
+            "quarantine_entry_id": self.quarantine_entry_id,
+            "detail": self.detail,
+            "depends_on_seq": list(self.depends_on_seq),
+            "item_digest": self.item_digest,
+            "position": self.position,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class BatchConclusionRecord:
+    batch_id: str
+    session_id: str
+    ne_id: str
+    seal_frame_index: int
+    topology_version: int
+    policy_epoch: int
+    verdict: str
+    total_items: int
+    dispatched_count: int
+    blocked_count: int
+    dependency_blocked_count: int
+    conclusion_digest: str
+    created_at: float
+    settled_at: float
+    items: tuple[BatchItemVerdictRecord, ...] = ()
+
+    def verify_digest(self) -> bool:
+        """Recompute the canonical per-seq verdict digest from persisted items."""
+        payload = [
+            {
+                "action_seq": item.action_seq,
+                "disposition": item.disposition,
+                "reason_code": item.reason_code,
+                "blocker_seq": item.blocker_seq,
+                "root_reason_code": item.root_reason_code,
+                "blocking_ne": item.blocking_ne,
+            }
+            for item in sorted(self.items, key=lambda i: i.action_seq)
+        ]
+        canonical = json.dumps(
+            {"session_id": self.session_id, "verdicts": payload},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest() == self.conclusion_digest
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "session_id": self.session_id,
+            "ne_id": self.ne_id,
+            "seal_frame_index": self.seal_frame_index,
+            "topology_version": self.topology_version,
+            "policy_epoch": self.policy_epoch,
+            "verdict": self.verdict,
+            "total_items": self.total_items,
+            "dispatched_count": self.dispatched_count,
+            "blocked_count": self.blocked_count,
+            "dependency_blocked_count": self.dependency_blocked_count,
+            "conclusion_digest": self.conclusion_digest,
+            "digest_verified": self.verify_digest(),
+            "created_at": self.created_at,
+            "settled_at": self.settled_at,
+            "items": [item.to_dict() for item in self.items],
+        }

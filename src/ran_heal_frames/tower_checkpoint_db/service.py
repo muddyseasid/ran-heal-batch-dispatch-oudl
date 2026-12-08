@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .contracts import (
+    BatchConclusionRecord,
+    BatchItemVerdictRecord,
     DispatchOrderRecord,
     HealSessionCheckpoint,
     MutexLeaseConflictError,
@@ -70,7 +72,8 @@ CREATE TABLE IF NOT EXISTS dispatch_orders (
     topology_version INTEGER NOT NULL,
     risk_level TEXT NOT NULL,
     status TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    batch_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ne_mutex_leases (
@@ -94,6 +97,54 @@ CREATE TABLE IF NOT EXISTS quarantine_records (
     detail TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS batch_conclusions (
+    batch_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    ne_id TEXT NOT NULL,
+    seal_frame_index INTEGER NOT NULL,
+    topology_version INTEGER NOT NULL,
+    policy_epoch INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    total_items INTEGER NOT NULL,
+    dispatched_count INTEGER NOT NULL,
+    blocked_count INTEGER NOT NULL,
+    dependency_blocked_count INTEGER NOT NULL,
+    conclusion_digest TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    settled_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_item_verdicts (
+    batch_id TEXT NOT NULL,
+    action_seq INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    ne_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    blocker_seq INTEGER,
+    root_reason_code TEXT,
+    blocking_ne TEXT,
+    blocking_order_id TEXT,
+    order_id TEXT,
+    idempotency_key TEXT,
+    quarantine_entry_id TEXT,
+    item_digest TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (batch_id, action_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_conclusions_session
+    ON batch_conclusions(session_id);
+CREATE INDEX IF NOT EXISTS idx_batch_item_session
+    ON batch_item_verdicts(session_id);
+CREATE INDEX IF NOT EXISTS idx_dispatch_orders_batch
+    ON dispatch_orders(batch_id);
 """
 
 
@@ -111,6 +162,10 @@ class TowerCheckpointStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        # In-process cache of the active topology pointer. Every topology meta
+        # mutation goes through this store instance, so the cache stays coherent
+        # and removes one SQLite round-trip per hot-path topology check.
+        self._active_meta_cache: tuple[int, int] | None = None
         self._configure_wal()
 
     def _configure_wal(self) -> None:
@@ -120,18 +175,34 @@ class TowerCheckpointStore:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_dispatch_orders_batch_id()
+
+    def _migrate_dispatch_orders_batch_id(self) -> None:
+        """Add batch_id to databases created before batch conclusions existed."""
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(dispatch_orders)").fetchall()
+        }
+        if "batch_id" not in columns:
+            self._conn.execute("ALTER TABLE dispatch_orders ADD COLUMN batch_id TEXT")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dispatch_orders_batch ON dispatch_orders(batch_id)"
+            )
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
     def _active_meta_unlocked(self) -> tuple[int, int]:
+        if self._active_meta_cache is not None:
+            return self._active_meta_cache
         row = self._conn.execute(
             "SELECT active_version, active_epoch FROM topology_meta WHERE singleton_id = 1"
         ).fetchone()
         if row is None:
             raise TopologyVersionNotFoundError("Topology metadata has not been initialized")
-        return int(row["active_version"]), int(row["active_epoch"])
+        self._active_meta_cache = (int(row["active_version"]), int(row["active_epoch"]))
+        return self._active_meta_cache
 
     def _row_to_topology(self, row: sqlite3.Row, active_version: int, active_epoch: int) -> TopologyPolicyRecord:
         raw_neighbors = json.loads(row["neighbors_json"])
@@ -201,6 +272,7 @@ class TowerCheckpointStore:
                     "SELECT * FROM topology_policies WHERE version = ?", (version,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._active_meta_cache = (version, 1)
                 return self._row_to_topology(row, version, 1)
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -314,6 +386,7 @@ class TowerCheckpointStore:
                     "SELECT * FROM topology_policies WHERE version = ?", (new_version,)
                 ).fetchone()
                 self._conn.execute("COMMIT")
+                self._active_meta_cache = (new_version, new_epoch)
                 return self._row_to_topology(row, new_version, new_epoch)
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -352,6 +425,7 @@ class TowerCheckpointStore:
                     (SessionState.INVALIDATED.value, now, SessionState.OPEN.value, new_epoch),
                 )
                 self._conn.execute("COMMIT")
+                self._active_meta_cache = (int(target_version), new_epoch)
                 return self._row_to_topology(target_row, int(target_version), new_epoch)
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -438,7 +512,17 @@ class TowerCheckpointStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
-        return self.get_session(session_id)
+        return HealSessionCheckpoint(
+            session_id=str(row["session_id"]),
+            ne_id=str(row["ne_id"]),
+            locked_topology_version=int(row["locked_topology_version"]),
+            locked_policy_epoch=int(row["locked_policy_epoch"]),
+            state=next_state,
+            byte_watermark=new_bytes,
+            frame_watermark=new_frames,
+            created_at=float(row["created_at"]),
+            updated_at=now,
+        )
 
     def is_session_topology_current(self, session_id: str) -> bool:
         with self._lock:
@@ -508,6 +592,7 @@ class TowerCheckpointStore:
         byte_watermark: int,
         frame_watermark: int,
         lease_ttl_seconds: float = 300.0,
+        batch_id: str | None = None,
     ) -> tuple[DispatchOrderRecord, bool]:
         now = time.time()
         with self._lock:
@@ -594,8 +679,9 @@ class TowerCheckpointStore:
                     """
                     INSERT INTO dispatch_orders (
                         order_id, idempotency_key, session_id, ne_id, action_seq, command,
-                        params_json, rollback_json, topology_version, risk_level, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        params_json, rollback_json, topology_version, risk_level, status,
+                        created_at, batch_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -610,6 +696,7 @@ class TowerCheckpointStore:
                         risk_level,
                         OrderStatus.COMMITTED.value,
                         now,
+                        batch_id,
                     ),
                 )
                 new_bytes = max(int(sess["byte_watermark"]), int(byte_watermark))
@@ -637,6 +724,10 @@ class TowerCheckpointStore:
     def _row_to_order(
         self, row: sqlite3.Row, status_override: OrderStatus | None = None
     ) -> DispatchOrderRecord:
+        try:
+            batch_id = row["batch_id"]
+        except IndexError:
+            batch_id = None
         return DispatchOrderRecord(
             order_id=str(row["order_id"]),
             idempotency_key=str(row["idempotency_key"]),
@@ -650,6 +741,7 @@ class TowerCheckpointStore:
             risk_level=str(row["risk_level"]),
             status=status_override or OrderStatus(str(row["status"])),
             created_at=float(row["created_at"]),
+            batch_id=str(batch_id) if batch_id is not None else None,
         )
 
     def list_orders(self, session_id: str | None = None) -> list[DispatchOrderRecord]:
@@ -742,3 +834,165 @@ class TowerCheckpointStore:
                 )
                 for row in rows
             ]
+
+    def save_batch_conclusion(
+        self, record: BatchConclusionRecord
+    ) -> BatchConclusionRecord:
+        """Upsert a batch conclusion and its per-item verdicts in one transaction."""
+        settled_at = float(record.settled_at or time.time())
+        items_payload = [item.to_dict() for item in record.items]
+        items_json = json.dumps(items_payload, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO batch_conclusions (
+                        batch_id, session_id, ne_id, seal_frame_index, topology_version,
+                        policy_epoch, verdict, total_items, dispatched_count, blocked_count,
+                        dependency_blocked_count, conclusion_digest, items_json,
+                        created_at, settled_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(batch_id) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        total_items = excluded.total_items,
+                        dispatched_count = excluded.dispatched_count,
+                        blocked_count = excluded.blocked_count,
+                        dependency_blocked_count = excluded.dependency_blocked_count,
+                        conclusion_digest = excluded.conclusion_digest,
+                        items_json = excluded.items_json,
+                        settled_at = excluded.settled_at
+                    """,
+                    (
+                        record.batch_id,
+                        record.session_id,
+                        record.ne_id,
+                        int(record.seal_frame_index),
+                        int(record.topology_version),
+                        int(record.policy_epoch),
+                        record.verdict,
+                        int(record.total_items),
+                        int(record.dispatched_count),
+                        int(record.blocked_count),
+                        int(record.dependency_blocked_count),
+                        record.conclusion_digest,
+                        items_json,
+                        float(record.created_at),
+                        settled_at,
+                    ),
+                )
+                self._conn.execute(
+                    "DELETE FROM batch_item_verdicts WHERE batch_id = ?",
+                    (record.batch_id,),
+                )
+                for item in record.items:
+                    self._conn.execute(
+                        """
+                        INSERT INTO batch_item_verdicts (
+                            batch_id, action_seq, session_id, ne_id, command, disposition,
+                            reason_code, blocker_seq, root_reason_code, blocking_ne,
+                            blocking_order_id, order_id, idempotency_key,
+                            quarantine_entry_id, item_digest, position, detail,
+                            depends_on_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item.batch_id,
+                            int(item.action_seq),
+                            item.session_id,
+                            item.ne_id,
+                            item.command,
+                            item.disposition,
+                            item.reason_code,
+                            item.blocker_seq,
+                            item.root_reason_code,
+                            item.blocking_ne,
+                            item.blocking_order_id,
+                            item.order_id,
+                            item.idempotency_key,
+                            item.quarantine_entry_id,
+                            item.item_digest,
+                            int(item.position),
+                            item.detail,
+                            json.dumps(list(item.depends_on_seq), ensure_ascii=False),
+                            float(item.created_at or time.time()),
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return record
+
+    def get_batch_conclusion(self, batch_id: str) -> BatchConclusionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_conclusions WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_batch_conclusion(row)
+
+    def list_batch_conclusions(
+        self, session_id: str | None = None
+    ) -> list[BatchConclusionRecord]:
+        with self._lock:
+            if session_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM batch_conclusions ORDER BY created_at ASC, batch_id ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM batch_conclusions WHERE session_id = ? "
+                    "ORDER BY created_at ASC, batch_id ASC",
+                    (session_id,),
+                ).fetchall()
+            return [self._row_to_batch_conclusion(row) for row in rows]
+
+    @staticmethod
+    def _row_to_batch_conclusion(row: sqlite3.Row) -> BatchConclusionRecord:
+        payload = json.loads(str(row["items_json"]))
+        items: list[BatchItemVerdictRecord] = []
+        for pos, raw in enumerate(payload):
+            deps = raw.get("depends_on_seq", ())
+            items.append(
+                BatchItemVerdictRecord(
+                    batch_id=str(row["batch_id"]),
+                    action_seq=int(raw["action_seq"]),
+                    session_id=str(raw.get("session_id", row["session_id"])),
+                    ne_id=str(raw["ne_id"]),
+                    command=str(raw["command"]),
+                    disposition=str(raw["disposition"]),
+                    reason_code=str(raw["reason_code"]),
+                    position=int(raw.get("position", pos)),
+                    item_digest=str(raw.get("item_digest", "")),
+                    blocker_seq=raw.get("blocker_seq"),
+                    root_reason_code=raw.get("root_reason_code"),
+                    blocking_ne=raw.get("blocking_ne"),
+                    blocking_order_id=raw.get("blocking_order_id"),
+                    order_id=raw.get("order_id"),
+                    idempotency_key=raw.get("idempotency_key"),
+                    quarantine_entry_id=raw.get("quarantine_entry_id"),
+                    detail=str(raw.get("detail", "")),
+                    depends_on_seq=tuple(int(d) for d in deps),
+                    created_at=float(raw.get("created_at", row["created_at"])),
+                )
+            )
+        return BatchConclusionRecord(
+            batch_id=str(row["batch_id"]),
+            session_id=str(row["session_id"]),
+            ne_id=str(row["ne_id"]),
+            seal_frame_index=int(row["seal_frame_index"]),
+            topology_version=int(row["topology_version"]),
+            policy_epoch=int(row["policy_epoch"]),
+            verdict=str(row["verdict"]),
+            total_items=int(row["total_items"]),
+            dispatched_count=int(row["dispatched_count"]),
+            blocked_count=int(row["blocked_count"]),
+            dependency_blocked_count=int(row["dependency_blocked_count"]),
+            conclusion_digest=str(row["conclusion_digest"]),
+            created_at=float(row["created_at"]),
+            settled_at=float(row["settled_at"]),
+            items=tuple(items),
+        )

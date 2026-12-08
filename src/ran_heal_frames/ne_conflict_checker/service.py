@@ -19,6 +19,7 @@ from .contracts import (
     ConflictCheckConfig,
     ConflictCode,
     ConflictFinding,
+    ConflictSnapshot,
     ConflictVerdict,
 )
 
@@ -39,11 +40,31 @@ class NeConflictChecker:
         self._store = store
         self.config = config or ConflictCheckConfig()
 
+    def load_snapshot(
+        self, topology_version: int, now_ts: float | None = None
+    ) -> ConflictSnapshot:
+        """Load one consistent topology + active-lease view for a whole batch."""
+        active_topo = self._store.get_active_topology()
+        locked_version_exists = True
+        try:
+            locked_topo = self._store.get_topology(int(topology_version))
+        except TopologyVersionNotFoundError:
+            locked_version_exists = False
+            locked_topo = active_topo
+        leases = tuple(self._store.list_active_leases(now_ts=now_ts))
+        return ConflictSnapshot(
+            active_topology=active_topo,
+            locked_topology=locked_topo,
+            leases=leases,
+            locked_version_exists=locked_version_exists,
+        )
+
     def evaluate_action(
         self,
         plan: StagedActionPlan,
         pending_batch_disruptive_nes: Iterable[str] = (),
         now_ts: float | None = None,
+        snapshot: ConflictSnapshot | None = None,
     ) -> ConflictVerdict:
         findings: list[ConflictFinding] = []
 
@@ -58,11 +79,14 @@ class NeConflictChecker:
             )
 
         # Priority 2: Topology policy version & epoch alignment.
-        active_topo = self._store.get_active_topology()
-        try:
-            locked_topo = self._store.get_topology(plan.topology_version)
-        except TopologyVersionNotFoundError:
-            locked_topo = active_topo
+        # A batch adjudication shares one snapshot so every item sees the same
+        # topology/lease world; single-action calls load a fresh snapshot.
+        if snapshot is None:
+            snapshot = self.load_snapshot(plan.topology_version, now_ts=now_ts)
+        active_topo = snapshot.active_topology
+        locked_topo = snapshot.locked_topology
+
+        if not snapshot.locked_version_exists:
             self._add(
                 findings,
                 ConflictCode.STALE_TOPOLOGY_VERSION,
@@ -104,12 +128,13 @@ class NeConflictChecker:
 
         # Priority 4 & 5: Cross-NE neighbor Xn handover mutex & cluster concurrency ceiling.
         if is_disruptive:
-            leases = self._store.list_active_leases(now_ts=now_ts)
+            leases = list(snapshot.leases)
+            pending_nes = set(pending_batch_disruptive_nes)
             self._check_neighbor_mutex(
-                plan, locked_topo, leases, set(pending_batch_disruptive_nes), findings
+                plan, locked_topo, leases, pending_nes, findings
             )
             self._check_cluster_quota(
-                plan, locked_topo, leases, set(pending_batch_disruptive_nes), findings
+                plan, locked_topo, leases, pending_nes, findings
             )
 
         # Priority 6: Radio parameter safety ranges.
