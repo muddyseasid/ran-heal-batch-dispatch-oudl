@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ran-heal-frames"
+version = "1.0.0"
+description = "Incremental SSE/JSON RAN self-healing frame parser and cross-NE conflict dispatch gate"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+ran-heal-frames = "ran_heal_frames.cli:main"

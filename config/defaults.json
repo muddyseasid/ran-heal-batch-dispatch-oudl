@@ -1,0 +1,56 @@
+{
+  "stream_limits": {
+    "max_session_buffer_bytes": 65536,
+    "max_total_buffer_bytes": 1048576,
+    "max_frame_bytes": 32768,
+    "max_line_bytes": 16384,
+    "max_nesting_depth": 12
+  },
+  "dispatch_policy": {
+    "lease_ttl_seconds": 300,
+    "require_rollback_for_disruptive": true,
+    "max_cluster_concurrent_disruptive": 2,
+    "tx_power_dbm_range": [10.0, 46.0],
+    "tilt_deg_range": [0.0, 15.0]
+  },
+  "default_topology": {
+    "version": 1,
+    "cluster_id": "ran-north-01",
+    "description": "华北 5G SA 宏站初始邻区拓扑与白名单策略",
+    "allowed_nes": [
+      "gNB-BJ-001",
+      "gNB-BJ-002",
+      "gNB-BJ-003",
+      "gNB-BJ-004",
+      "gNB-TJ-010",
+      "gNB-TJ-011"
+    ],
+    "neighbors": {
+      "gNB-BJ-001": ["gNB-BJ-002", "gNB-BJ-003"],
+      "gNB-BJ-002": ["gNB-BJ-001", "gNB-BJ-004"],
+      "gNB-BJ-003": ["gNB-BJ-001"],
+      "gNB-BJ-004": ["gNB-BJ-002"],
+      "gNB-TJ-010": ["gNB-TJ-011"],
+      "gNB-TJ-011": ["gNB-TJ-010"]
+    },
+    "allowed_commands": [
+      "kpi_probe",
+      "vswr_scan",
+      "rru_temp_read",
+      "log_tail",
+      "tx_power_adjust",
+      "tilt_adjust",
+      "reset_rru",
+      "reboot_bbu",
+      "cell_lock",
+      "pci_reassign"
+    ],
+    "disruptive_commands": [
+      "reset_rru",
+      "reboot_bbu",
+      "cell_lock",
+      "pci_reassign"
+    ],
+    "max_cluster_disruptive": 2
+  }
+}

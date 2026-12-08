@@ -1,0 +1,2 @@
+# Pure Python 3.11 standard library runtime.
+# No third-party packages are required to run tests, CLI, or HTTP API.
